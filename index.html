@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>РБМК-1000 • СКАЛА</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; }
+        body { background: #000000; height: 100vh; display: flex; align-items: flex-end; justify-content: flex-start; font-family: 'Courier New', 'Fira Code', monospace; }
+        .terminal { background: #000000; width: 100%; height: 100vh; display: flex; flex-direction: column; justify-content: flex-end; }
+        .output { flex: 1; background: #000000; overflow-y: auto; padding: 8px 12px; font-family: 'Courier New', monospace; font-size: 14px; line-height: 1.5; color: #ffffff; white-space: pre-wrap; }
+        .input-line { background: #000000; padding: 0px 12px 12px 12px; display: flex; align-items: center; gap: 8px; }
+        .prompt { color: #ffffff; font-size: 14px; }
+        .cmd-input { background: transparent; border: none; color: #ffffff; font-family: 'Courier New', monospace; font-size: 14px; flex: 1; outline: none; caret-color: #ffffff; }
+        .output::-webkit-scrollbar { width: 6px; background: #111; }
+        .output::-webkit-scrollbar-thumb { background: #333; }
+        
+        .cell { display: inline-block; text-align: center; font-family: monospace; font-weight: bold; width: 52px; }
+        .tvel-green { background-color: #006600; color: #ffffff; }
+        .tvel-yellow { background-color: #886600; color: #ffffff; }
+        .tvel-red { background-color: #880000; color: #ffffff; }
+        .tvel-blink { background-color: #ff0000; color: #ffffff; animation: blink 0.4s step-end infinite; }
+        .tvel-gray { background-color: #222222; color: #888888; }
+        .tvel-dead { background-color: #111111; color: #333333; }
+        .rod-deep { background-color: #333333; color: #aaaaaa; }
+        .rod-mid { background-color: #666666; color: #ffffff; }
+        .rod-shallow { background-color: #228822; color: #ffffff; }
+        .rod-out { background-color: #ff6600; color: #000000; }
+        .rod-gray { background-color: #222222; color: #888888; }
+        .rod-dead { background-color: #111111; color: #333333; }
+        @keyframes blink { 0%,100% { background-color: #ff0000; } 50% { background-color: #ffffff; color: #000000; } }
+    </style>
+</head>
+<body>
+<div class="terminal">
+    <div class="output" id="outputLog"></div>
+    <div class="input-line">
+        <span class="prompt">]></span>
+        <input type="text" class="cmd-input" id="cmdInput" autofocus spellcheck="false">
+    </div>
+</div>
+
+<script>
+    // ============================================================
+    // РБМК-1000 • ФИНАЛЬНЫЙ СИМУЛЯТОР
+    // ============================================================
+    
+    let state = {
+        reactor_on: false, n_percent: 0.15, rho_pcm: -400, rods: 100, rod_temp: 25,
+        az5_active: false, tip_timer: 0, startup_procedure: false,
+        xenon: 0.95, samarium: 0.45,
+        fuel_temp: 520, graphite_temp: 470,
+        knit: [0.001,0.001,0.001],
+        pen1_on: false, pen2_on: false, pen1_ok: true, pen2_ok: true,
+        gcn1_on: false, gcn2_on: false, gcn1_ok: true, gcn2_ok: true,
+        gcn1_rpm: 0, gcn2_rpm: 0, flow_reactor: 0,
+        drum_pressure: 1.2, water_level: 380,
+        gpz1_open: 0, gpz2_open: 0, gpz1_ok: true, gpz2_ok: true,
+        bru_a_open: 0, bru_b_open: 0, bru_a_ok: true, bru_b_ok: true,
+        turbine1_mw: 0, turbine2_mw: 0, turbine1_rpm: 0, turbine2_rpm: 0,
+        turbine1_pressure: 0.1, turbine2_pressure: 0.1, turbine1_temp: 120, turbine2_temp: 120,
+        power_history: [], time: 0, sim_speed: 1.0,
+        meltdown_triggered: false, system_dead: false,
+    };
+    for(let i=0;i<60;i++) state.power_history.push(0.15);
+    
+    function getTvelColorClass() {
+        if(state.system_dead) return "tvel-dead";
+        if(state.fuel_temp>1400||state.n_percent>140) return "tvel-blink";
+        if(state.fuel_temp>1100||state.n_percent>100) return "tvel-red";
+        if(state.fuel_temp>850||state.n_percent>70) return "tvel-yellow";
+        if(!state.reactor_on) return "tvel-gray";
+        return "tvel-green";
+    }
+    function getRodColorClass() {
+        if(state.system_dead) return "rod-dead";
+        if(state.rods>=80) return "rod-deep";
+        if(state.rods>=50) return "rod-mid";
+        if(state.rods>=20) return "rod-shallow";
+        return "rod-out";
+    }
+    
+    function buildReactorMnemonic() {
+        if(state.system_dead){
+            let d=["╔══════════════════════════════════════════════════════════════════╗",
+                   "║              АКТИВНАЯ ЗОНА [СИСТЕМА УНИЧТОЖЕНА]                  ║",
+                   "╠══════════════════════════════════════════════════════════════════╣"];
+            for(let i=0;i<13;i++) d.push("║                                          ║");
+            d.push("╚══════════════════════════════════════════════════════════════════╝");
+            return d.join("\n");
+        }
+        const sz=13, cx=6, cy=6, r=6;
+        let lines=[];
+        lines.push("╔══════════════════════════════════════════════════════════════════╗");
+        lines.push("║                    АКТИВНАЯ ЗОНА РБМК-1000                       ║");
+        lines.push("╠══════════════════════════════════════════════════════════════════╣");
+        const tcol=getTvelColorClass(), rcol=getRodColorClass(), ftemp=(state.fuel_temp-273.15).toFixed(0);
+        for(let y=0;y<sz;y++){
+            let line="║ ";
+            for(let x=0;x<sz;x++){
+                let dx=x-cx, dy=y-cy, d=Math.hypot(dx,dy);
+                if(d<=r){
+                    if((x+y)%2===0) line+=`<span class="cell ${tcol}">${ftemp}°C</span>`;
+                    else line+=`<span class="cell ${rcol}">${Math.floor(state.rods)}/${Math.floor(state.rod_temp)}</span>`;
+                } else line+="      ";
+            }
+            line+=" ║";
+            lines.push(line);
+        }
+        let stat=state.reactor_on?"РАБОТА":"ОСТАНОВЛЕН";
+        lines.push("╠══════════════════════════════════════════════════════════════════╣");
+        lines.push(`║ СТАТУС:${stat} | МОЩН:${state.n_percent.toFixed(1)}% | ρ:${state.rho_pcm.toFixed(0)}pcm | СТЕРЖ:${state.rods.toFixed(0)}% ║`);
+        lines.push(`║ ТОПЛИВО:${state.fuel_temp.toFixed(0)}K | КСЕНОН:${(state.xenon*100).toFixed(1)}% | САМАРИЙ:${(state.samarium*100).toFixed(1)}% ║`);
+        lines.push(`║ БС:${state.drum_pressure.toFixed(2)}МПа | УРОВ:${Math.round(state.water_level)}мм | РАСХ:${Math.round(state.flow_reactor)}м³/ч ║`);
+        lines.push(`║ ГЦН:${state.gcn1_on?"ВКЛ":"ВЫКЛ"} ${Math.round(state.gcn1_rpm)} | ${state.gcn2_on?"ВКЛ":"ВЫКЛ"} ${Math.round(state.gcn2_rpm)} ║`);
+        lines.push(`║ ТУРБИНЫ:${(state.turbine1_mw+state.turbine2_mw).toFixed(0)}МВт | ГПЗ:${state.gpz1_open}%/${state.gpz2_open}% ║`);
+        lines.push("╚══════════════════════════════════════════════════════════════════╝");
+        return lines.join("\n");
+    }
+    
+    function printToConsole(t){ 
+        let out=document.getElementById('outputLog'); 
+        let l=document.createElement('div'); 
+        l.style.whiteSpace="pre-wrap"; 
+        l.style.fontFamily="'Courier New', monospace"; 
+        l.style.fontSize="14px"; 
+        l.style.color="#ffffff"; 
+        l.innerHTML=t; 
+        out.appendChild(l); 
+        out.scrollTop=out.scrollHeight; 
+        while(out.children.length>300) out.removeChild(out.firstChild);
+    }
+    
+    function render(){ document.getElementById('outputLog').innerHTML = buildReactorMnemonic(); }
+    
+    function triggerMeltdown(){
+        if(state.meltdown_triggered) return;
+        state.meltdown_triggered=true;
+        printToConsole("\n═══════════════════════════════════════════════════");
+        printToConsole("⚠️ КРИТИЧЕСКОЕ РАЗРУШЕНИЕ АКТИВНОЙ ЗОНЫ ⚠️");
+        printToConsole("═══════════════════════════════════════════════════");
+        setTimeout(()=>{ state.system_dead=true; render(); },5000);
+    }
+    
+    function updatePhysics(dt){
+        if(dt>0.045) dt=0.045;
+        if(state.meltdown_triggered||state.system_dead) return;
+        if(state.n_percent>=200||state.fuel_temp>=2200){ triggerMeltdown(); return; }
+        
+        if(state.startup_procedure&&!state.reactor_on&&state.rods<60){ state.reactor_on=true; state.startup_procedure=false; printToConsole("[ЗАПУСК] КРИТИЧНОСТЬ"); }
+        if(state.az5_active&&state.tip_timer===0&&state.rods<80&&state.reactor_on){ state.tip_timer=1.2; printToConsole("[КОНЦЕВОЙ ЭФФЕКТ]"); }
+        let extra=0;
+        if(state.tip_timer>0){ state.tip_timer-=dt; extra=420*(state.tip_timer/1.2); if(state.tip_timer<=0) printToConsole("[КОНЦ.ЭФФЕКТ ЗАВЕРШЁН]"); }
+        
+        let rodRho=(state.rods-55)*5.2, xenRho=-380*Math.min(1,state.xenon*1.25), samRho=-85*state.samarium;
+        let dopRho=(state.fuel_temp-970)/970*-180, graRho=(state.graphite_temp-680)/680*45;
+        let totalRho=state.rho_pcm+rodRho+xenRho+samRho+dopRho+graRho+extra;
+        totalRho=Math.min(650,Math.max(-650,totalRho));
+        let bet=720, dol=totalRho/bet;
+        let period=dol>0.99?0.45:(dol>0.5?1.8:(dol>0?10/(1-dol):-6/dol));
+        let mult=(period>0&&period<100)?Math.exp(dt/period):(period<0?Math.exp(dt/Math.max(-period,0.4)):1+totalRho/8000*dt);
+        let newP=state.n_percent*mult;
+        if(!state.reactor_on&&newP<0.5) newP=state.n_percent*0.995;
+        if((!state.gcn1_on||!state.gcn1_ok)&&(!state.gcn2_on||!state.gcn2_ok)&&newP>1) newP*=0.98;
+        state.n_percent=Math.min(320,Math.max(0.1,newP));
+        if(state.n_percent<0.5&&!state.reactor_on) state.n_percent=0.15;
+        
+        let pf=state.n_percent/100;
+        let xenGen=state.reactor_on?0.085*pf:0.012;
+        state.xenon+=(xenGen-0.032*state.xenon*(pf+0.25)-0.021*state.xenon)*dt;
+        state.xenon=Math.min(1.45,Math.max(0.2,state.xenon));
+        let samGen=state.reactor_on?0.012*pf:0.003;
+        state.samarium+=(samGen-0.0035*state.samarium)*dt;
+        state.samarium=Math.min(1.2,Math.max(0.05,state.samarium));
+        
+        let heat=(state.n_percent/100)*(state.reactor_on?1:0.05);
+        state.fuel_temp+=(0.22*heat-0.08*(state.fuel_temp-520)/100)*dt;
+        state.fuel_temp=Math.min(2200,Math.max(470,state.fuel_temp));
+        state.graphite_temp+=(0.038*heat-0.022*(state.graphite_temp-470)/100)*dt;
+        state.graphite_temp=Math.min(980,Math.max(420,state.graphite_temp));
+        let tr=25+(state.n_percent/100)*45+(state.az5_active?15:0);
+        state.rod_temp+=(tr-state.rod_temp)*dt*0.3;
+        state.rod_temp=Math.min(100,Math.max(20,state.rod_temp));
+        
+        let baseKn=state.n_percent/100;
+        for(let i=0;i<3;i++) state.knit[i]=baseKn*(0.85+Math.random()*0.3);
+        
+        let targetFlow=0;
+        if(state.gcn1_on&&state.gcn1_ok) targetFlow+=2500;
+        if(state.gcn2_on&&state.gcn2_ok) targetFlow+=2500;
+        state.flow_reactor+=(targetFlow-state.flow_reactor)*dt*1.5;
+        state.flow_reactor=Math.min(5500,Math.max(0,state.flow_reactor));
+        
+        let targetPress=1.2+(state.n_percent/100)*6.5;
+        let bruRelease=(state.bru_a_open/100)*2.5+(state.bru_b_open/100)*5;
+        targetPress-=bruRelease;
+        state.drum_pressure+=(targetPress-state.drum_pressure)*dt*0.2;
+        state.drum_pressure=Math.min(8,Math.max(0.5,state.drum_pressure));
+        
+        let feed=0;
+        if(state.pen1_on&&state.pen1_ok) feed+=400;
+        if(state.pen2_on&&state.pen2_ok) feed+=400;
+        let steamTake=state.n_percent/100*800;
+        state.water_level+=(feed-steamTake)*dt*0.02;
+        state.water_level=Math.min(600,Math.max(200,state.water_level));
+        
+        if(!state.az5_active&&state.reactor_on){
+            let tg=1000;
+            if(state.gcn1_ok) state.gcn1_rpm+=(tg-state.gcn1_rpm)*dt*0.5;
+            if(state.gcn2_ok) state.gcn2_rpm+=(tg-state.gcn2_rpm)*dt*0.5;
+            state.gcn1_on=state.gcn1_rpm>100; state.gcn2_on=state.gcn2_rpm>100;
+        }
+        
+        let targetTurb=(state.n_percent/100)*1000*0.94;
+        state.turbine1_mw+=((targetTurb*(state.gpz1_open/100))-state.turbine1_mw)*dt*0.2;
+        state.turbine2_mw+=((targetTurb*(state.gpz2_open/100))-state.turbine2_mw)*dt*0.2;
+        state.turbine1_rpm=3000*(state.turbine1_mw/1000)*(state.reactor_on?1:0);
+        state.turbine2_rpm=3000*(state.turbine2_mw/1000)*(state.reactor_on?1:0);
+        state.turbine1_pressure=state.drum_pressure*0.7*(state.gpz1_open/100);
+        state.turbine2_pressure=state.drum_pressure*0.7*(state.gpz2_open/100);
+        state.turbine1_temp=180+state.n_percent*0.8;
+        state.turbine2_temp=180+state.n_percent*0.8;
+        
+        if(state.az5_active){
+            state.rods=Math.min(100,state.rods+200*dt);
+            if(state.rods>=99.9){ state.az5_active=false; state.reactor_on=false; printToConsole("[АЗ-5 ВЫПОЛНЕНА]"); }
+        }
+        if(state.reactor_on) state.rho_pcm+=(Math.random()-0.5)*2*dt;
+        state.rho_pcm=Math.min(300,Math.max(-450,state.rho_pcm));
+        
+        state.power_history.push(state.n_percent);
+        if(state.power_history.length>60) state.power_history.shift();
+        state.time+=dt;
+    }
+    
+    function processCommand(cmd){
+        let inp=cmd.trim().toUpperCase();
+        if(inp==="") return;
+        
+        if(inp==="СТАТ"||inp==="СТАТИСТИКА"){ render(); }
+        else if(inp==="ДОКУМЕНТАЦИЯ"){ window.location.href="manual.html"; }
+        else if(state.system_dead){ printToConsole("[СИСТЕМА УНИЧТОЖЕНА]"); return; }
+        else if(state.meltdown_triggered){ printToConsole("[РАЗРУШЕНИЕ]"); return; }
+        else if(inp==="ЗАПУСК"||inp==="ПУСК"){
+            if(!state.reactor_on&&!state.startup_procedure){
+                if(state.rods>70) printToConsole("[ОШИБКА] СТЕРЖНИ СЛИШКОМ ГЛУБОКО");
+                else{ state.startup_procedure=true; printToConsole("[ЗАПУСК] ПРОЦЕДУРА ПУСКА"); }
+            } else printToConsole("[ОШИБКА]");
+        }
+        else if(inp==="ОСТАНОВ"||inp==="ОСТАНОВКА"){
+            if(state.reactor_on&&!state.az5_active){ state.az5_active=true; printToConsole("[ОСТАНОВ]"); }
+            else printToConsole("[ОШИБКА]");
+        }
+        else if(inp==="АЗ-5"){
+            if(!state.az5_active&&state.reactor_on){ state.az5_active=true; state.tip_timer=0; printToConsole("[АЗ-5]"); }
+            else printToConsole("[ОШИБКА]");
+        }
+        else if(inp.startsWith("ВВОД ")){
+            let v=parseFloat(inp.split(" ")[1]);
+            if(!isNaN(v)&&v>=0&&v<=100&&!state.az5_active){
+                state.rods=v; printToConsole(`[ВВОД] ${v}%`);
+                if(v<60&&state.startup_procedure&&!state.reactor_on){ state.startup_procedure=false; state.reactor_on=true; printToConsole("[ЗАПУСК] КРИТИЧНОСТЬ"); }
+            } else if(state.az5_active) printToConsole("[ОТКАЗ] АЗ-5 АКТИВНА");
+            else printToConsole("[ОШИБКА] 0-100");
+        }
+        else if(inp==="ПЭН 1 ВКЛ"){ if(state.pen1_ok){ state.pen1_on=true; printToConsole("[ПЭН-1 ВКЛ]"); } else printToConsole("[ОТКАЗ] ПЭН-1 НЕИСПРАВЕН"); }
+        else if(inp==="ПЭН 1 ВЫКЛ"){ state.pen1_on=false; printToConsole("[ПЭН-1 ВЫКЛ]"); }
+        else if(inp==="ПЭН 2 ВКЛ"){ if(state.pen2_ok){ state.pen2_on=true; printToConsole("[ПЭН-2 ВКЛ]"); } else printToConsole("[ОТКАЗ] ПЭН-2 НЕИСПРАВЕН"); }
+        else if(inp==="ПЭН 2 ВЫКЛ"){ state.pen2_on=false; printToConsole("[ПЭН-2 ВЫКЛ]"); }
+        else if(inp==="ГЦН 1 ВКЛ"){ if(state.gcn1_ok){ state.gcn1_on=true; printToConsole("[ГЦН-1 ВКЛ]"); } else printToConsole("[ОТКАЗ] ГЦН-1 НЕИСПРАВЕН"); }
+        else if(inp==="ГЦН 1 ВЫКЛ"){ state.gcn1_on=false; printToConsole("[ГЦН-1 ВЫКЛ]"); }
+        else if(inp==="ГЦН 2 ВКЛ"){ if(state.gcn2_ok){ state.gcn2_on=true; printToConsole("[ГЦН-2 ВКЛ]"); } else printToConsole("[ОТКАЗ] ГЦН-2 НЕИСПРАВЕН"); }
+        else if(inp==="ГЦН 2 ВЫКЛ"){ state.gcn2_on=false; printToConsole("[ГЦН-2 ВЫКЛ]"); }
+        else if(inp.startsWith("ГПЗ 1 OPEN ")){ let v=parseFloat(inp.split(" ")[3]); if(!isNaN(v)&&v>=0&&v<=100&&state.gpz1_ok){ state.gpz1_open=v; printToConsole(`[ГПЗ-1] ${v}%`); } else printToConsole("[ОШИБКА]"); }
+        else if(inp.startsWith("ГПЗ 2 OPEN ")){ let v=parseFloat(inp.split(" ")[3]); if(!isNaN(v)&&v>=0&&v<=100&&state.gpz2_ok){ state.gpz2_open=v; printToConsole(`[ГПЗ-2] ${v}%`); } else printToConsole("[ОШИБКА]"); }
+        else if(inp==="ТУРБИНЫ"){ printToConsole(`ТГ-1:${state.turbine1_mw.toFixed(0)}МВт ${Math.round(state.turbine1_rpm)}об ${state.turbine1_pressure.toFixed(2)}МПа`); printToConsole(`ТГ-2:${state.turbine2_mw.toFixed(0)}МВт ${Math.round(state.turbine2_rpm)}об ${state.turbine2_pressure.toFixed(2)}МПа`); }
+        else if(inp==="РЕАКТИВНОСТЬ"){ printToConsole(`ρ: ${state.rho_pcm.toFixed(0)} PCM`); }
+        else if(inp==="КСЕНОН"){ printToConsole(`XE-135: ${(state.xenon*100).toFixed(1)}%`); }
+        else if(inp==="САМАРИЙ"){ printToConsole(`SM-149: ${(state.samarium*100).toFixed(1)}%`); }
+        else if(inp==="ДАВЛЕНИЕ"){ printToConsole(`БС: ${state.drum_pressure.toFixed(2)} МПА`); }
+        else if(inp==="УРОВЕНЬ"){ printToConsole(`ВОДА: ${Math.round(state.water_level)} ММ`); }
+        else if(inp==="НАСОСЫ"){ printToConsole(`ПЭН-1:${state.pen1_on?"ВКЛ":"ВЫКЛ"} ПЭН-2:${state.pen2_on?"ВКЛ":"ВЫКЛ"} ГЦН-1:${state.gcn1_on?"ВКЛ":"ВЫКЛ"} ГЦН-2:${state.gcn2_on?"ВКЛ":"ВЫКЛ"}`); }
+        else if(inp==="КНИТ"){ printToConsole(`К1:${state.knit[0].toFixed(4)} К2:${state.knit[1].toFixed(4)} К3:${state.knit[2].toFixed(4)}`); }
+        else if(inp==="АРХИВ"){ printToConsole(state.power_history.slice(-12).map(v=>v.toFixed(1)).join(" → ")); }
+        else if(inp==="ТАБЛО"){
+            let d=[];
+            if(state.n_percent>108) d.push("МОЩНОСТЬ >108%");
+            if(state.water_level<350) d.push("УРОВЕНЬ <350ММ");
+            if(state.drum_pressure>7.5) d.push("ДАВЛЕНИЕ >7.5МПА");
+            if(!state.pen1_ok||!state.pen2_ok) d.push("ОТКАЗ ПИТАНИЯ");
+            if(!state.gcn1_ok||!state.gcn2_ok) d.push("ОТКАЗ ЦИРКУЛЯЦИИ");
+            if(d.length===0) printToConsole("НОРМА");
+            else d.forEach(x=>printToConsole(x));
+        }
+        else if(inp.startsWith("ИМПУЛЬС")){ let sp=parseFloat(inp.split(" ")[1]); if(!isNaN(sp)&&sp>=0.3&&sp<=5) state.sim_speed=sp; else printToConsole("0.3-5"); }
+        else if(inp==="ОТКАЗ ПЭН 1"){ state.pen1_ok=false; state.pen1_on=false; printToConsole("[ОТКАЗ] ПЭН-1"); }
+        else if(inp==="ОТКАЗ ПЭН 2"){ state.pen2_ok=false; state.pen2_on=false; printToConsole("[ОТКАЗ] ПЭН-2"); }
+        else if(inp==="ОТКАЗ ГЦН 1"){ state.gcn1_ok=false; state.gcn1_on=false; printToConsole("[ОТКАЗ] ГЦН-1"); }
+        else if(inp==="ОТКАЗ ГЦН 2"){ state.gcn2_ok=false; state.gcn2_on=false; printToConsole("[ОТКАЗ] ГЦН-2"); }
+        else if(inp==="ОТКАЗ ГПЗ 1"){ state.gpz1_ok=false; state.gpz1_open=0; printToConsole("[ОТКАЗ] ГПЗ-1"); }
+        else if(inp==="ОТКАЗ ГПЗ 2"){ state.gpz2_ok=false; state.gpz2_open=0; printToConsole("[ОТКАЗ] ГПЗ-2"); }
+        else if(inp==="СБРОС"){
+            state.reactor_on=false; state.n_percent=0.15; state.rho_pcm=-400; state.rods=100; state.rod_temp=25;
+            state.xenon=0.95; state.samarium=0.45; state.fuel_temp=520; state.graphite_temp=470;
+            state.az5_active=false; state.startup_procedure=false; state.tip_timer=0;
+            state.drum_pressure=1.2; state.water_level=380; state.flow_reactor=0;
+            state.pen1_on=state.pen2_on=state.gcn1_on=state.gcn2_on=false;
+            state.gpz1_open=state.gpz2_open=0; state.bru_a_open=state.bru_b_open=0;
+            state.turbine1_mw=state.turbine2_mw=0; state.turbine1_rpm=state.turbine2_rpm=0;
+            state.pen1_ok=state.pen2_ok=state.gcn1_ok=state.gcn2_ok=state.gpz1_ok=state.gpz2_ok=state.bru_a_ok=state.bru_b_ok=true;
+            printToConsole("[СБРОС]");
+            render();
+        }
+        else if(inp==="CLEAR"){ document.getElementById('outputLog').innerHTML=""; render(); }
+        else if(inp==="HELP"){
+            printToConsole("═══════════════════════════════════════════════════════════════════");
+            printToConsole("КОМАНДЫ УПРАВЛЕНИЯ:");
+            printToConsole("  СТАТ              - мнемосхема реактора");
+            printToConsole("  ЗАПУСК / ПУСК     - запустить реактор");
+            printToConsole("  ОСТАНОВ / ОСТАНОВ - остановить реактор");
+            printToConsole("  ВВОД [0-100]      - установить стержни");
+            printToConsole("  АЗ-5              - аварийная защита");
+            printToConsole("  ПЭН 1 ВКЛ/ВЫКЛ    - питательные насосы");
+            printToConsole("  ГЦН 1 ВКЛ/ВЫКЛ    - циркуляционные насосы");
+            printToConsole("  ГПЗ 1 OPEN [0-100] - паровые задвижки");
+            printToConsole("  ТУРБИНЫ           - параметры турбин");
+            printToConsole("  ДАВЛЕНИЕ, УРОВЕНЬ, КСЕНОН, САМАРИЙ");
+            printToConsole("  КНИТ, АРХИВ, ТАБЛО");
+            printToConsole("  ОТКАЗ <ПЭН/ГЦН/ГПЗ> <1/2> - отказ оборудования");
+            printToConsole("  ИМПУЛЬС [0.3-5]   - скорость времени");
+            printToConsole("  СБРОС             - сброс в холодный останов");
+            printToConsole("  CLEAR             - очистка экрана");
+            printToConsole("  ДОКУМЕНТАЦИЯ      - техническое руководство + зачёт");
+            printToConsole("═══════════════════════════════════════════════════════════════════");
+        }
+        else{ printToConsole(`[ОШИБКА] ${cmd}`); }
+        render();
+    }
+    
+    let lastTime=0;
+    function simLoop(now){
+        if(!lastTime){ lastTime=now; requestAnimationFrame(simLoop); return; }
+        let dt=Math.min(0.05,(now-lastTime)/1000);
+        if(dt>0.001) updatePhysics(dt*state.sim_speed);
+        lastTime=now; render(); requestAnimationFrame(simLoop);
+    }
+    
+    const inpEl=document.getElementById('cmdInput');
+    inpEl.addEventListener("keypress",e=>{ if(e.key==="Enter"){ processCommand(inpEl.value); inpEl.value=""; } });
+    document.body.addEventListener('click',()=>inpEl.focus());
+    render(); requestAnimationFrame(simLoop); inpEl.focus();
+</script>
+</body>
+</html>
